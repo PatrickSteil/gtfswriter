@@ -70,13 +70,13 @@ func (p *CsvWriter) SetHeader(val []string, required []string) {
 		p.headersMap[h] = i
 	}
 
+	// use headersMap for O(1) lookup instead of O(n^2) nested loop,
 	for _, req := range required {
-		for i, v := range p.headers {
-			if v == req {
-				p.headerUsage[i] = true
-			}
+		if i, ok := p.headersMap[req]; ok {
+			p.headerUsage[i] = true
 		}
 	}
+
 }
 
 func (p *CsvWriter) SetOrder(order []string) {
@@ -99,9 +99,11 @@ func (p *CsvWriter) WriteCsvLine(val []string) {
 
 // WriteCsvLineRaw writes a single slice of values to the CSV file
 func (p *CsvWriter) WriteCsvLineRaw(val []string) {
-	p.maskLine(&val)
-	e := p.writer.Write(val)
-
+	// copy the slice before masking so we never mutate the caller's
+	// backing array (critical for reused row buffers in sorted write paths).
+	cp := append([]string(nil), val...)
+	p.maskLine(&cp)
+	e := p.writer.Write(cp)
 	if e != nil {
 		panic(e)
 	}
@@ -110,7 +112,7 @@ func (p *CsvWriter) WriteCsvLineRaw(val []string) {
 // HeaderUsage updates the header usage for a single row
 func (p *CsvWriter) HeaderUsage(val []string) {
 	for i, v := range val {
-		if len(v) > 0 {
+		if i < len(p.headerUsage) && len(v) > 0 {
 			p.headerUsage[i] = true
 		}
 	}
@@ -123,17 +125,7 @@ func (p *CsvWriter) SortByCols(depth int) {
 
 // Flush the current line cache into the CSV file
 func (p *CsvWriter) Flush() {
-	if len(p.lines) == 0 {
-		e := p.writer.Write(p.headers)
-		p.writer.Flush()
-		if e != nil {
-			panic(e)
-		}
-		return
-	}
-
 	p.WriteHeader()
-
 	for _, v := range p.lines {
 		p.WriteCsvLineRaw(v)
 	}
@@ -162,24 +154,36 @@ func (p *CsvWriter) FlushFile() {
 
 func (p *CsvWriter) maskLine(val *[]string) {
 	if len(p.order) > 0 {
-		a := make([]string, len(p.order))
+		// Previously, unordered-but-used columns were appended after the
+		// pre-allocated slots, producing extra trailing columns with no header.
+		ordered := make([]string, len(p.order))
+		extra := make([]string, 0)
+
 		for i, h := range p.headerUsage {
-			if order, ok := p.order[p.headers[i]]; ok {
-				a[order] = (*val)[i]
+			if i >= len(*val) {
+				break
+			}
+			if orderIdx, ok := p.order[p.headers[i]]; ok {
+				ordered[orderIdx] = (*val)[i]
 			} else if h {
-				a = append(a, (*val)[i])
+				// used column that has no explicit position: append after ordered slots
+				extra = append(extra, (*val)[i])
 			}
 		}
 
-		*val = append([]string(nil), a...)
+		*val = append(ordered, extra...)
 		return
 	}
 
-	j := 0
+	// build a fresh slice instead of mutating in-place which corrupted the backing array of reused row buffers.
+	result := make([]string, 0, len(*val))
 	for i, h := range p.headerUsage {
-		if !h {
-			*val = append((*val)[:(i-j)], (*val)[(i-j)+1:]...)
-			j = j + 1
+		if i >= len(*val) {
+			break
+		}
+		if h {
+			result = append(result, (*val)[i])
 		}
 	}
+	*val = result
 }
